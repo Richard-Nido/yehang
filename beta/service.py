@@ -70,7 +70,7 @@ def source_preferences(db, p):
 
 
 def selected_sources(rows, prefs):
-    options = sources_by_metric(rows)
+    options = sources_by_metric(rows, ZONE.key)
     return {
         m: prefs[m] if prefs.get(m) in options[m] else options[m][0] for m in options
     }
@@ -83,7 +83,7 @@ def observations(db, p, first, last, prefs):
     )
 
 
-def snapshot(db, p, selected=None, review_end=None, schedule_start=None):
+def snapshot(db, p, selected=None, review_end=None, schedule_start=None, clock=None):
     mode(p)
     setup(db)
     if p == DEMO:
@@ -91,7 +91,7 @@ def snapshot(db, p, selected=None, review_end=None, schedule_start=None):
         demo.extend(db, DEMO)
     with db:
         db.execute("BEGIN")
-        view = planning.read(db, p, ZONE.key)
+        view = planning.read(db, p, ZONE.key, as_of=local(clock) if clock else None)
         now = local(view.now)
         today = now.date()
         latest = db.execute(
@@ -101,12 +101,12 @@ def snapshot(db, p, selected=None, review_end=None, schedule_start=None):
         day = (
             date.fromisoformat(selected)
             if selected
-            else (local(latest[0]).date() if latest else today)
+            else (local(latest[0]).date() if latest and not clock else today)
         )
         week_end = date.fromisoformat(review_end) if review_end else today
         week_start = date.fromisoformat(schedule_start) if schedule_start else today
         prefs = source_preferences(db, p)
-        current = observations(db, p, now - 36 * DAY, now, prefs)
+        current = observations(db, p, now - 43 * DAY, now, prefs)
         if today - 6 * DAY <= day <= today:
             data = current
         else:
@@ -114,7 +114,7 @@ def snapshot(db, p, selected=None, review_end=None, schedule_start=None):
                 db,
                 p,
                 local(day.isoformat()) - 36 * DAY,
-                min(now, local(day.isoformat()) + DAY),
+                min(now, local((day + 2 * DAY).isoformat())),
                 prefs,
             )
         contexts = schedule.contexts(db, p, ZONE.key)
@@ -142,15 +142,38 @@ def snapshot(db, p, selected=None, review_end=None, schedule_start=None):
                         title="休息日",
                     )
                 )
-        active = list({r["plan_id"]: r for r in view.history}.values())
-        coaching_prefs = coaching.preferences(db, p)
+        def visible_plan(row):
+            if not clock:
+                return True
+            created = json.loads(row["basis"]).get("clock")
+            return not created or local(created) <= now
+
+        visible_history = [r for r in view.history if visible_plan(r)]
+        latest_plans = {r["plan_id"]: r for r in visible_history}
+        skipped_ids = set()
+        for pid, plan_row in latest_plans.items():
+            fb = feedback.get(db, p, pid)
+            if fb.get("status") == "跳过" and fb.get("version", 0) <= plan_row["version"]:
+                completion = local(fb["actual_end"]) if fb.get("actual_end") else local(plan_row["end"])
+                if not clock or now >= completion:
+                    skipped_ids.add(pid)
+        active = [r for pid, r in latest_plans.items() if pid not in skipped_ids]
+        raw_prefs = coaching.preferences(db, p)
+        if raw_prefs.get("set_clock") and local(raw_prefs["set_clock"]) > now:
+            coaching_prefs = {"target_sleep": None, "caffeine_mode": "off"}
+        else:
+            coaching_prefs = {
+                "target_sleep": raw_prefs.get("target_sleep"),
+                "caffeine_mode": raw_prefs.get("caffeine_mode", "off"),
+            }
         target_sleep = coaching.target_for(coaching_prefs, now)
         rec = recommend(
             now, [b for b in blocks if b["kind"] != "rest"], active, current, contexts, target_sleep
         )
         availability = rest_windows(now, [b for b in blocks if b["kind"] != "rest"], active, target_sleep)
         advice = coaching.build(now, current, contexts, blocks, active,
-            schedule.records(db, p, "events"), coaching_prefs, rec, availability)
+            schedule.records(db, p, "events"), coaching_prefs, rec, availability,
+            day=day if not selected else None)
         week, _ = feedback.week(db, p, week_end, ZONE.key)
         review_rows = rows_for(
             db,
@@ -160,10 +183,32 @@ def snapshot(db, p, selected=None, review_end=None, schedule_start=None):
         )
         # Long user-adjusted plans may span beyond the displayed week.
         reviews = []
+        week_first = week_end - 6 * DAY
         for r in week:
+            vis = latest_plans.get(r["plan_id"])
+            if vis is None:
+                continue
             record = feedback.get(db, p, r["plan_id"])
+            if r["version"] > vis["version"]:
+                r = dict(
+                    vis,
+                    status="未反馈",
+                    actual_start=None,
+                    actual_end=None,
+                    fatigue=None,
+                    note="",
+                )
+                if not week_first <= local(r["start"]).date() <= week_end:
+                    continue
+                hidden_future = True
+            else:
+                completion = local(r["actual_end"]) if r["actual_end"] else local(r["end"])
+                hidden_future = bool(clock) and now < completion
+            status = "未反馈" if hidden_future else r["status"]
+            fatigue = None if hidden_future else r["fatigue"]
+            note = "" if hidden_future else (r["note"] or "")
             actual = dict(r)
-            if r["actual_start"]:
+            if not hidden_future and r["actual_start"]:
                 actual.update(start=r["actual_start"], end=r["actual_end"])
             a, z = local(actual["start"]), local(actual["end"])
             sample_rows = review_rows
@@ -175,23 +220,21 @@ def snapshot(db, p, selected=None, review_end=None, schedule_start=None):
             picked = selected_sources(sample_rows, prefs)
             evidence = (
                 followup(actual, sample_rows, picked, now)
-                if r["status"] != "跳过"
+                if status != "跳过"
                 else {"state": "已跳过", "details": []}
             )
             reviews.append(
                 dict(
                     id=r["plan_id"],
-                    version=next(
-                        a["version"] for a in active if a["plan_id"] == r["plan_id"]
-                    ),
+                    version=vis["version"],
                     feedbackRev=record.get("revision", 0),
                     basisVersion=r["version"],
                     start=stamp(r["start"]),
                     end=stamp(r["end"]),
                     minutes=r["minutes"],
-                    status=r["status"],
-                    fatigue=r["fatigue"],
-                    note=r["note"] or "",
+                    status=status,
+                    fatigue=fatigue,
+                    note=note,
                     evidence=evidence,
                 )
             )
@@ -205,6 +248,7 @@ def snapshot(db, p, selected=None, review_end=None, schedule_start=None):
             profile=p,
             revision=view.revision,
             now=stamp(now),
+            testClock=stamp(now) if clock else None,
             day=str(day),
             weekEnd=str(week_end),
             scheduleStart=str(week_start),
@@ -228,6 +272,11 @@ def snapshot(db, p, selected=None, review_end=None, schedule_start=None):
                 for b in blocks
                 if local(b["end"]) > local(week_start.isoformat())
                 and local(b["start"]) < local(week_start.isoformat()) + 7 * DAY
+            ],
+            planningBlocks=[
+                b
+                for b in blocks
+                if local(b["end"]) > now and local(b["start"]) < local(view.limit)
             ],
             plans=[
                 dict(
@@ -286,9 +335,14 @@ def remove(db, p, body):
     with schedule.edit(db, p, mode(p), body["revision"]):
         k = body["kind"]
         if k == "rest":
+            day_str = str(local(body["start"]).date())
             db.execute(
-                "INSERT INTO context_history(profile_id,day,context,origin) VALUES(?,?,'unknown','manual')",
-                (p, str(local(body["start"]).date())),
+                "DELETE FROM context_history WHERE profile_id=? AND day=? AND origin='fixture' AND context='rest'",
+                (p, day_str),
+            )
+            db.execute(
+                "INSERT INTO context_history(profile_id,day,context,origin) VALUES(?,?,NULL,'manual')",
+                (p, day_str),
             )
         else:
             table = schedule.BLOCK_TABLE[k]
@@ -329,6 +383,9 @@ def save_plan(db, p, body):
             version = previous + 1
         else:
             uid = uuid4().hex
+        basis = {"origin": "beta", "zone": ZONE.key}
+        if body.get("clock"):
+            basis["clock"] = local(body["clock"]).isoformat()
         db.execute(
             "INSERT INTO plans VALUES (?,?,?,?,?,?,?)",
             (
@@ -338,7 +395,7 @@ def save_plan(db, p, body):
                 stamp(a),
                 stamp(b),
                 minutes,
-                json.dumps({"origin": "beta", "zone": ZONE.key}),
+                json.dumps(basis),
             ),
         )
         db.execute("UPDATE profiles SET revision=revision+1 WHERE profile_id=?", (p,))

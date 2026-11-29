@@ -39,10 +39,29 @@ def affected(db, profile, group):
     return f"{count('feedback')} 条执行反馈"
 
 
+HEALTH_SYNC_TABLES = (
+    "health_sync_batches",
+    "health_sync_ids",
+    "health_sync_deleted",
+    "health_sync_sources",
+    "health_sync_owner",
+)
+
+
 def clear(db, profile, group, revision):
     with schedule.edit(db, profile, mode(profile), revision):
         affected(db, profile, group)
         for table in GROUPS[group]:
             field = "profile" if table == "beta_labels" else "profile_id"
             db.execute(f"DELETE FROM {table} WHERE {field}=?", (profile,))
+        if group == "health" and profile == "personal-main":
+            existing = {
+                r[0]
+                for r in db.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                )
+            }
+            for table in HEALTH_SYNC_TABLES:
+                if table in existing:
+                    db.execute(f"DELETE FROM {table}")
         db.execute("DELETE FROM explanation_replays WHERE profile_id=?", (profile,))

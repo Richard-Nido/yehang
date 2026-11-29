@@ -70,12 +70,12 @@ class View:
     history: list
 
 
-def read(db, profile, zone_name):
+def read(db, profile, zone_name, *, as_of=None):
     zone = ZoneInfo(zone_name)
     prefs = db.execute("""SELECT minutes,demo_clock FROM planning_settings
         WHERE profile_id=?""", (profile,)).fetchone()
     minutes, clock = prefs or (30, None)
-    now = planner.endpoint(clock, "演示时钟") if clock else datetime.now(timezone.utc)
+    now = as_of if as_of is not None else (planner.endpoint(clock, "演示时钟") if clock else datetime.now(timezone.utc))
     limit = midnight(now.astimezone(zone).date() + timedelta(days=7), zone)
     blocks = []
     available, busy = [], []

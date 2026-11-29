@@ -1,10 +1,12 @@
 # 夜航
 
-**0.1.0-beta.3** · 本机运行的轮班休息助手
+**0.1.0-beta.4** · 本机运行的轮班休息助手
 
 把 Apple 健康记录和未来七天的日程放在一起，找到可以休息的时段。保存计划后，可用实际记录和自己的感受回看这次休息。应用统一按上海时间展示。
 
-当前源码已包含 2026-11-27 更新：PulsHealth 局域网同步试运行、可休息时段展示、目标入睡时间与本机行动建议。Mac 可下载 beta.3；Windows 已发布的安装包仍为 beta.2，体验这些更新请按下方从源码启动。手机连接说明见 [PulsHealth 同步](docs/pulshealth-sync.md)。
+beta.4 改进了 PulsHealth 配对和逐批同步进度，支持全局测试时钟、历史计划复盘和完整健康文件导入，并修正了跨日指标、数据去重和历史时钟下的推荐。手机连接说明见 [PulsHealth 同步](docs/pulshealth-sync.md)。
+
+在总览选择日期会把全局规划时钟移至该日，保留原时分。总览和「休息计划 → 调整规划时间」共用同一上海时钟，七日安排和复盘可单独调整查看范围。测试时间在当前浏览器标签页按档案保留；可恢复实时或示例默认时间。
 
 ## Mac 安装
 
@@ -12,7 +14,7 @@
 
 ## Windows 安装
 
-从 [GitHub Release](https://github.com/Richard-Nido/yehang/releases/tag/v0.1.0-beta.2) 下载适合的 x64 安装包，双击安装后打开「夜航」。两个安装包都内置 Python 环境。启动器会打开本机浏览器，关闭启动器可结束服务。
+从 [beta.4 Release](https://github.com/Richard-Nido/yehang/releases/tag/v0.1.0-beta.4) 下载适合的 x64 安装包，双击安装后打开「夜航」。两个安装包都内置 Python 环境。启动器会打开本机浏览器，关闭启动器可结束服务。
 
 | 安装包 | 适用场景 |
 |---|---|
@@ -37,7 +39,7 @@ python launch_studio.py
 ## 首次体验
 
 - 总览的「切换」可进入示例档案，手机上点页首档案名。示例使用虚构记录和固定时钟，可直接体验推荐、调整和保存。
-- 在「我的档案 → 数据输入」选择解压后的 Apple 健康 export.xml，或符合互动版 v1 格式、mode 为 personal 的 JSON。单文件上限 1 GiB（1,073,741,824 字节）。文件在本机分块处理，重复导入会合并已有记录。
+- 在「我的档案 → 数据输入」选择解压后的 Apple 健康 export.xml，或符合互动版 v1 格式、mode 为 personal 的 JSON。健康文件无应用层大小上限。上传和解析完整导出需要足够的本机临时磁盘空间；大文件会显示耗时提示。文件在本机分块处理，重复导入会合并已有记录。
 - 在「设置 → 配置文字与排班模型」填写 Base URL、接口协议、API Key、模型名称。可从服务获取模型列表，也可直接输入模型 ID。支持 OpenAI Chat Completions、OpenAI Responses、Anthropic Messages、Google Gemini。配置方式参考 [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI/blob/main/config.example.yaml)。
 - 「身体解读」默认在本机生成，只解释达到个人参照提示门槛的变化，并结合班次、疲劳反馈和目标入睡时间安排短休与咖啡因提醒。无需本地大模型或 API Key，依据与适用条件在底部统一展开；另保留 API 可选文字补充接口。「排班识别」仍需配置支持图像输入的模型服务。
 - 「七日安排」上传图片、PDF 或 Office 文件时，页面会说明所选文件将发送给视觉模型。Word、Excel、PowerPoint 在本机转为 PDF 后逐页转成图像。模型提取人员、日期和班次。多人表先选择本人，勾选确认后保存。不明确的班次可手动补充。手动输入支持多选日期、跨夜班和小时/分钟滚轮。

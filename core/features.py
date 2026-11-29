@@ -76,15 +76,32 @@ def daily_features(rows, sources, zone_name, coverage=None):
     for (m, d), values in samples.items():
         days[m][d] = Feature(median(values), len(values), "样本中位数")
     for (m, d), intervals in cumulative.items():
+        deduped = {}
+        for a, b, val, est in intervals:
+            key = (a, b, val)
+            deduped[key] = deduped.get(key, False) or est
+        positive = sorted(
+            ((a, b, val, est) for (a, b, val), est in deduped.items() if a < b),
+            key=lambda item: (item[0], -(item[1] - item[0]).total_seconds(), -item[2]),
+        )
+        total = sum(val for a, b, val in deduped if a == b)
         latest = None
-        conflict = False
-        for a, b, _, _ in sorted(intervals):
-            if a < b:
-                conflict |= latest is not None and a < latest
-                latest = max(latest, b) if latest else b
-        estimated = any(i[3] for i in intervals)
-        days[m][d] = Feature(None if conflict else sum(i[2] for i in intervals), len(intervals),
-                             "同源累计段重叠冲突" if conflict else "跨日按秒分摊（估算）" if estimated else "同源累计")
+        merged = False
+        for a, b, val, _ in positive:
+            if latest is None or a >= latest:
+                total += val
+                latest = b
+            else:
+                merged = True
+                if b > latest:
+                    total += val * ((b - latest).total_seconds() / (b - a).total_seconds())
+                    latest = b
+        estimated = any(deduped.values())
+        days[m][d] = Feature(
+            total,
+            len(deduped),
+            "跨日按秒分摊（估算）" if estimated else "同源累计（已合并重叠）" if merged else "同源累计",
+        )
     segments = defaultdict(list)
     intervals = list(asleep_intervals(sleep_rows, sources.get("sleep")))
     for s in group_sleep(intervals, zone):

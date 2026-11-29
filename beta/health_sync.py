@@ -8,6 +8,9 @@ import socket
 from threading import Lock, Thread
 from uuid import UUID
 
+from beta.sync_progress import SyncProgress
+from beta.lan import addresses
+
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 import uvicorn
@@ -19,7 +22,8 @@ DEFAULT_USER = '5ea4d000-0000-4000-8000-000000000001'
 MAX_BODY = 32 << 20
 
 
-def create_receiver(token):
+def create_receiver(token, progress=None):
+    progress = progress or SyncProgress()
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 
     @app.middleware('http')
@@ -39,39 +43,49 @@ def create_receiver(token):
 
     @app.post('/v1/batches')
     async def ingest(request: Request):
-        raw = bytearray()
-        async for chunk in request.stream():
-            raw.extend(chunk)
-            if len(raw) > MAX_BODY:
-                return JSONResponse({'error': 'body too large'}, status_code=413)
+        length = request.headers.get("content-length","")
+        ticket = progress.start(int(length) if length.isdigit() else None)
+        result = None
         try:
-            encoding = request.headers.get('content-encoding', 'identity').lower()
-            if encoding == 'gzip':
-                body = gunzip(bytes(raw))
-            elif encoding in ('identity', ''):
-                body = bytes(raw)
-            else:
-                raise BadRequest('unsupported content encoding')
-            if len(body) > MAX_DECODED:
-                raise TooLarge('body too large')
-            batch = parse_batch(body.decode('utf-8'))
-            user = str(UUID(request.headers.get('x-user-id') or DEFAULT_USER))
-            # 同步写入在工作线程执行；不会占住本机浏览器的事件循环。
+            raw = bytearray()
+            async for chunk in request.stream():
+                if len(raw) + len(chunk) > MAX_BODY:
+                    raise TooLarge("body too large")
+                raw.extend(chunk)
+                progress.update(ticket, "receiving", len(raw), int(length) if length.isdigit() else None)
+            encoding = request.headers.get("content-encoding", "identity").lower()
+            user = str(UUID(request.headers.get("x-user-id") or DEFAULT_USER))
             from starlette.concurrency import run_in_threadpool
+
             def save():
+                progress.update(ticket, "decoding")
+                if encoding == "gzip":
+                    body = gunzip(bytes(raw))
+                elif encoding in ("identity", ""):
+                    body = raw
+                else:
+                    raise BadRequest("unsupported content encoding")
+                if len(body) > MAX_DECODED:
+                    raise TooLarge("body too large")
+                batch = parse_batch(body.decode("utf-8"))
+                def report(stage, done, total):
+                    progress.update(ticket, stage, done, total)
                 with ws.open_workspace() as db:
-                    return health_sync.apply_batch(db, batch, user)
-            return await run_in_threadpool(save)
+                    return health_sync.apply_batch(db, batch, user, progress=report)
+            result = await run_in_threadpool(save)
+            return result
         except UnsupportedVersion:
             return JSONResponse({'error': 'unsupported protocol version', 'supportedVersions': [1]}, status_code=400)
         except TooLarge:
             return JSONResponse({'error': 'body too large'}, status_code=413)
         except PermissionError as e:
             return JSONResponse({'error': str(e)}, status_code=403)
-        except (BadRequest, ValueError, TypeError, KeyError, OverflowError):
+        except (BadRequest, ValueError, TypeError, KeyError, OverflowError, OSError):
             return JSONResponse({'error': '批次字段、时间、单位或记录身份无效，整批未导入'}, status_code=400)
         except Exception:
             return JSONResponse({'error': '暂时无法保存，请稍后重试'}, status_code=503)
+        finally:
+            progress.finish(ticket, result)
     return app
 
 
@@ -83,6 +97,7 @@ class Controller:
         self.lock = Lock()
         self.token = None
         self.port = None
+        self.progress = SyncProgress()
 
     def credential(self):
         path = Path(os.environ['YEHANG_DB_PATH']).parent / 'health-sync-token.json'
@@ -92,12 +107,20 @@ class Controller:
                 json.dump({'token': secrets.token_urlsafe(32)}, f)
             if os.name != 'nt':
                 path.chmod(0o600)
-        return json.loads(path.read_text())['token']
+        try:
+            data = json.loads(path.read_text(encoding='utf8'))
+            token = data['token']
+        except (json.JSONDecodeError, UnicodeDecodeError, KeyError, TypeError):
+            raise ValueError('本地健康同步凭据文件已损坏，请删除或重置后重试。') from None
+        if not isinstance(token, str) or not token:
+            raise ValueError('本地健康同步凭据文件格式无效，请删除或重置后重试。')
+        return token
 
     def start(self, port=8520):
         with self.lock:
             if self.worker and self.worker.is_alive():
                 return self.info()
+            token = self.credential()
             sock = socket.socket()
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
@@ -106,9 +129,10 @@ class Controller:
             except OSError:
                 sock.close()
                 raise ValueError('同步端口被占用，请换一个端口') from None
-            self.token, self.port = self.credential(), sock.getsockname()[1]
+            self.token, self.port = token, sock.getsockname()[1]
             self.sock = sock
-            self.server = uvicorn.Server(uvicorn.Config(create_receiver(self.token), access_log=False,
+            self.progress = SyncProgress()
+            self.server = uvicorn.Server(uvicorn.Config(create_receiver(self.token, self.progress), access_log=False,
                 log_config=None, ws='none', loop='asyncio', http='h11'))
             self.worker = Thread(target=self.server.run, kwargs={'sockets': [sock]}, daemon=True)
             self.worker.start()
@@ -126,6 +150,7 @@ class Controller:
 
     def info(self):
         return {'running': bool(self.worker and self.worker.is_alive()), 'port': self.port,
+                'addresses': addresses() if self.worker and self.worker.is_alive() else [],
                 'token': self.token if self.worker and self.worker.is_alive() else None}
 
 

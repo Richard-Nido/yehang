@@ -44,9 +44,15 @@ def desktop(server, sock, url):
             status.set("启动失败，请关闭后重新打开。")
 
     def exit_app():
-        server.should_exit = True
-        open_button.state(["disabled"])
-        status.set("正在结束本机服务…")
+        if not server.should_exit:
+            try:
+                from beta.health_sync import controller
+                controller.stop()
+            except Exception:
+                pass
+            server.should_exit = True
+            open_button.state(["disabled"])
+            status.set("正在结束本机服务…")
         if worker.is_alive():
             root.after(150, exit_app)
         else:

@@ -68,5 +68,5 @@ app = BUNDLE(
     icon=str(ROOT / '.build/yehang.icns'),
     bundle_identifier='org.yehang.desktop',
     version='0.1.0',
-    info_plist={'CFBundleDisplayName':'夜航','CFBundleShortVersionString':os.environ.get('YEHANG_BUILD_VERSION','0.1.0-beta.3'),'CFBundleVersion':'0.1.0.3','LSMinimumSystemVersion':'13.0','NSHighResolutionCapable':True},
+    info_plist={'CFBundleDisplayName':'夜航','CFBundleShortVersionString':os.environ.get('YEHANG_BUILD_VERSION','0.1.0-beta.4'),'CFBundleVersion':'0.1.0.4','LSMinimumSystemVersion':'13.0','NSHighResolutionCapable':True},
 )

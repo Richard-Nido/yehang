@@ -54,11 +54,10 @@ export function coachingPanel(target, d, refresh) {
     <p class="note">${esc(assessment?.text||'')}</p>
     <div class="coachingActions">${cards.map(c=>actionCard(c,advice)).join('')}</div></section>
     <details class="coachingEvidence"><summary>依据与适用条件 · 统一查看</summary>
-    <p class="detail">${esc(advice.scope)}</p><p class="detail">只提示睡眠偏少、静息心率偏高或 HRV 偏低且达到个人参照提示门槛的变化。沿用评分的过去 28 日稳健参照，至少 14 个有效日，同情境达到 7 日时优先使用；偏离一个稳健尺度触发提示，属于产品规则，不是医学异常诊断。缺测、覆盖不完整或样本不足时不作偏离判断，也不代表正常。HRV 受测量时段、活动等影响，不能推断心情。行动按规划时刻的近期记录和未来日程生成，不把历史回看日期当成现在。</p>
+    <p class="detail">${esc(advice.scope)}</p><p class="detail">只提示睡眠偏少、静息心率偏高或 HRV 偏低且达到个人参照提示门槛的变化。沿用评分的过去 28 日稳健参照，至少 14 个有效日，同情境达到 7 日时优先使用；偏离一个稳健尺度触发提示，属于产品规则，不是医学异常诊断。缺测、覆盖不完整或样本不足时不作偏离判断，也不代表正常。HRV 受测量时段、活动等影响，不能推断心情。行动按当前规划时刻之前的健康记录和此后的日程生成。</p>
     <h4>各项建议的条件</h4>${advice.cards.map(c=>`<div class="coachingCondition"><b>${esc(c.title)}</b><p class="detail">${esc(c.text)}</p></div>`).join('')}
     <h4>研究与方法来源</h4>${sources.map(([id,e],i)=>`<div class="coachingReference"><a href="${esc(e.url)}" target="_blank" rel="noreferrer">${i+1}. ${esc(e.title)} ↗</a><p class="detail">${esc(e.finding)}</p><p class="detail">适用范围：${esc(e.scope)}</p></div>`).join('')}
     <p class="detail">${esc(advice.version)} · 规划时刻 ${esc(advice.generated_at.replace('T',' '))}</p></details>`;
-  $('#retry').hidden = true;
   $('#coachingSettings').onclick = () => settings(d, refresh);
 }
 function settings(d, refresh) {
@@ -73,7 +72,7 @@ function settings(d, refresh) {
     e.preventDefault();
     try {
       const t=$('#sleepTarget',b).value;
-      await api('coaching',{profile:d.profile,revision:d.revision,target_sleep:t ? t+'+08:00':null,caffeine_mode:$('#caffeineMode',b).value});
+      await api('coaching',{profile:d.profile,revision:d.revision,clock:d.testClock || undefined,target_sleep:t ? t+'+08:00':null,caffeine_mode:$('#caffeineMode',b).value});
       close(); await refresh(); toast('已更新入睡目标与行动建议');
     } catch(err) { $('#coachingError',b).textContent=err.message; }
   };

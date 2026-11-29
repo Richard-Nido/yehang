@@ -20,10 +20,16 @@ FIELDS = ("id", "metric", "source", "value", "unit", "start", "end")
 def open_workspace():
     path = Path(os.environ.get("YEHANG_DB_PATH", DEFAULT_DB))
     path.parent.mkdir(parents=True, exist_ok=True)
-    db = sqlite3.connect(path, timeout=15)
+    db = sqlite3.connect(path, timeout=30)
     try:
         db.row_factory = sqlite3.Row
+        db.execute("PRAGMA busy_timeout = 30000")
         db.execute("PRAGMA foreign_keys = ON")
+        if str(path) != ":memory:" and "mode=ro" not in str(path):
+            mode = db.execute("PRAGMA journal_mode").fetchone()
+            if not mode or str(mode[0]).lower() != "wal":
+                db.execute("PRAGMA journal_mode = WAL")
+            db.execute("PRAGMA synchronous = NORMAL")
         initialize(db)
         yield db
     finally:
@@ -44,16 +50,28 @@ def _legacy_rows(cursor):
         yield row
 
 
+def _ensure_indexes(db):
+    db.execute("CREATE INDEX IF NOT EXISTS identities_content ON identities(profile_id, content)")
+    db.execute("CREATE INDEX IF NOT EXISTS conflicts_identity ON conflicts(profile_id, source, id)")
+    db.execute("CREATE INDEX IF NOT EXISTS samples_source ON samples(profile_id, source)")
+
+
 def initialize(db):
     from storage import feedback, planning
     from storage.schedule import initialize as initialize_schedule
     version = db.execute("PRAGMA user_version").fetchone()[0]
     if version == 5:
+        existing = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+        if not {"identities_content", "conflicts_identity", "samples_source"}.issubset(existing):
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                _ensure_indexes(db)
         return
     with db:
         db.execute("BEGIN IMMEDIATE")
         version = db.execute("PRAGMA user_version").fetchone()[0]
         if version == 5:
+            _ensure_indexes(db)
             return
         if version in (2, 3, 4):
             if version == 2:
@@ -61,6 +79,7 @@ def initialize(db):
             if version < 4:
                 planning.initialize(db)
             feedback.initialize(db)
+            _ensure_indexes(db)
             db.execute("PRAGMA user_version = 5")
             return
         if version != 0:
@@ -110,6 +129,7 @@ def initialize(db):
         initialize_schedule(db)
         planning.initialize(db)
         feedback.initialize(db)
+        _ensure_indexes(db)
         db.execute("PRAGMA user_version = 5")
 
 
@@ -158,11 +178,11 @@ def estimate(db, profile, rows, aliases):
     return Counter(action for action, *_ in classify(db, profile, rows, aliases))
 
 
-def _insert_batch(db, profile, token, rows, settings):
+def _insert_batch(db, profile, token, rows, settings, *, on_progress=None):
     db.execute("INSERT INTO imports(profile_id,token,settings) VALUES (?,?,?)",
                (profile, token, json.dumps(settings, ensure_ascii=False)))
     counts = Counter()
-    for action, row, content, new_ids in classify(db, profile, rows, settings.get("aliases", {})):
+    for n, (action, row, content, new_ids) in enumerate(classify(db, profile, rows, settings.get("aliases", {})), 1):
         params = dict(row, profile=profile, token=token, content=content)
         if action == "added":
             db.execute("""INSERT INTO samples VALUES (:profile,:content,:token,:id,:metric,:source,
@@ -173,6 +193,8 @@ def _insert_batch(db, profile, token, rows, settings):
             db.execute("INSERT INTO conflicts VALUES (:profile,:token,:source,:id,:incoming)",
                        dict(params, incoming=json.dumps(row, ensure_ascii=False)))
         counts[action] += 1
+        if on_progress and n % 128 == 0:
+            on_progress(n)
     result = tuple(counts[k] for k in ("added", "duplicate", "conflict"))
     db.execute("UPDATE imports SET added=?,duplicate=?,conflict=? WHERE profile_id=? AND token=?",
                (*result, profile, token))

@@ -4,8 +4,10 @@ import json
 from collections import Counter, defaultdict
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from zoneinfo import ZoneInfo
 
 from adapters.health import read_export
+from core.sleep import ASLEEP, utc_time
 
 FIXTURE = Path(__file__).resolve().parents[1] / "yehang-week/fixtures/crossnight.json"
 DEMO_FILES = ("crossnight.json", "crossnight.xml", "b2-six-metrics.json", "b2-six-metrics.xml",
@@ -47,12 +49,34 @@ def read_demo_records():
     return json.loads(FIXTURE.read_text(encoding="utf8"))["records"]
 
 
-def sources_by_metric(rows):
+def sources_by_metric(rows, zone_name="Asia/Shanghai"):
+    zone = ZoneInfo(zone_name)
     counts = defaultdict(Counter)
+    latest = defaultdict(dict)
+    asleep = defaultdict(set)
     for row in rows:
-        if not row.get("excluded"):
-            counts[row["metric"]][row["source"]] += 1
-    return {metric: sorted(options, key=lambda s: (-options[s], s)) for metric, options in counts.items()}
+        if row.get("excluded"):
+            continue
+        m, s = row["metric"], row["source"]
+        counts[m][s] += 1
+        day = utc_time(row["end"]).astimezone(zone).date()
+        prev = latest[m].get(s)
+        if prev is None or day > prev:
+            latest[m][s] = day
+        if m == "sleep" and row.get("value") in ASLEEP:
+            asleep[m].add(s)
+    return {
+        metric: sorted(
+            options,
+            key=lambda s: (
+                metric == "sleep" and s not in asleep[metric],
+                -latest[metric][s].toordinal(),
+                -options[s],
+                s,
+            ),
+        )
+        for metric, options in counts.items()
+    }
 
 
 def fixture_family(settings):

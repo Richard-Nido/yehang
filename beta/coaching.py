@@ -28,17 +28,24 @@ def initialize(db):
     with db:
         db.execute('''CREATE TABLE IF NOT EXISTS coaching_preferences (
             profile_id TEXT PRIMARY KEY REFERENCES profiles,
-            target_sleep TEXT, caffeine_mode TEXT NOT NULL DEFAULT 'off')''')
+            target_sleep TEXT, caffeine_mode TEXT NOT NULL DEFAULT 'off',
+            set_clock TEXT)''')
+        cols = {r[1] for r in db.execute('PRAGMA table_info(coaching_preferences)')}
+        if 'set_clock' not in cols:
+            db.execute('ALTER TABLE coaching_preferences ADD COLUMN set_clock TEXT')
 
 
 def preferences(db, profile):
-    row = db.execute('SELECT target_sleep,caffeine_mode FROM coaching_preferences WHERE profile_id=?', (profile,)).fetchone()
-    return dict(row) if row else {'target_sleep':None, 'caffeine_mode':'off'}
+    row = db.execute('SELECT target_sleep,caffeine_mode,set_clock FROM coaching_preferences WHERE profile_id=?', (profile,)).fetchone()
+    return dict(row) if row else {'target_sleep':None, 'caffeine_mode':'off', 'set_clock':None}
 
 
 def target_for(prefs, now):
     target = prefs.get('target_sleep')
-    return local(target) if target and local(target) > local(now) else None
+    if not target:
+        return None
+    t, current = local(target), local(now)
+    return t if current < t <= current + timedelta(days=7) else None
 
 
 def save_preferences(db, profile, mode, revision, body, now):
@@ -55,8 +62,12 @@ def save_preferences(db, profile, mode, revision, body, now):
             raise ValueError('目标入睡须带时区，且在规划时刻之后七天内')
         target = stamp(t)
     with edit(db, profile, mode, revision):
-        db.execute('INSERT INTO coaching_preferences VALUES (?,?,?) ON CONFLICT(profile_id) DO UPDATE SET target_sleep=excluded.target_sleep,caffeine_mode=excluded.caffeine_mode',
-                   (profile, target, caffeine))
+        db.execute(
+            'INSERT INTO coaching_preferences (profile_id,target_sleep,caffeine_mode,set_clock) VALUES (?,?,?,?) '
+            'ON CONFLICT(profile_id) DO UPDATE SET target_sleep=excluded.target_sleep,'
+            'caffeine_mode=excluded.caffeine_mode,set_clock=excluded.set_clock',
+            (profile, target, caffeine, local(now).isoformat()),
+        )
     return {}
 
 
@@ -64,25 +75,33 @@ def clock(t):
     return stamp(t)[5:16].replace('T', ' ')
 
 
-def build(now, features, contexts, blocks, plans, events, prefs, recommendation, availability):
+def _has_hr_or_hrv(features, day):
+    return (
+        features.get('resting_hr', {}).get(day, Feature()).value is not None
+        or features.get('hrv_sdnn', {}).get(day, Feature()).value is not None
+    )
+
+
+def build(now, features, contexts, blocks, plans, events, prefs, recommendation, availability, day=None):
     now = local(now)
     today = now.date()
+    yesterday = today - timedelta(days=1)
     cards = []
     def add(kind, title, text, ids, **extra):
         cards.append(dict(kind=kind, title=title, text=text, evidence=ids, **extra))
 
-    days = [d for d,f in features['sleep'].items() if today-timedelta(days=1) <= d <= today
+    days = [d for d,f in features['sleep'].items() if yesterday <= d <= today
             and f.value is not None and not f.partial]
     if not days:
         assessment = '近期缺少可用的完整睡眠记录，不能判断你是否少睡；下面只按已知日程安排，不把缺失当作零。'
     else:
-        day = max(days)
-        f, baseline, same, _, delta, _ = compare(features['sleep'], day, contexts, 'sleep')
+        sleep_day = max(days)
+        f, baseline, same, _, delta, _ = compare(features['sleep'], sleep_day, contexts, 'sleep')
         if delta is not None and delta < 0:
             basis = '相似班次' if same.ready else '长期历史'
-            assessment = f'{day.month}/{day.day} 记录的睡眠比你自己的{basis}少 {abs(delta):.0f} 分钟。若当晚佩戴和记录完整，应优先保护下一次主要睡眠，小憩只是临时补充。'
+            assessment = f'{sleep_day.month}/{sleep_day.day} 记录的睡眠比你自己的{basis}少 {abs(delta):.0f} 分钟。若当晚佩戴和记录完整，应优先保护下一次主要睡眠，小憩只是临时补充。'
         else:
-            assessment = f'{day.month}/{day.day} 有睡眠记录；目前不能仅凭这些记录判断恢复是否充分。休息安排同时取决于下一班和你计划何时入睡。'
+            assessment = f'{sleep_day.month}/{sleep_day.day} 有睡眠记录；目前不能仅凭这些记录判断恢复是否充分。休息安排同时取决于下一班和你计划何时入睡。'
 
     shift = next((b for b in sorted(blocks, key=lambda b:b['start'])
                   if b['kind'] in ('night','day','work') and local(b['end']) > now), None)
@@ -93,13 +112,23 @@ def build(now, features, contexts, blocks, plans, events, prefs, recommendation,
         assessment += ' 还未填写接下来的工作班次，暂时不能围绕开班时刻安排提神提醒。'
     add('assessment','先看身体与下一班',assessment,['nap','schedule'])
 
-    signals = assess(features, today, contexts).signals
-    pulse, hrv = signals['resting_hr'], signals['hrv_sdnn']
-    # 偏离 1 个稳健尺度只触发核对提示，不改变咖啡因剂量或宣称疲劳原因。
-    if pulse.z is not None and hrv.z is not None and pulse.z >= 1 and hrv.z <= -1:
-        add('check','先核对身体感受','今天静息心率偏高、HRV 偏低于个人参照。先核对是否刚运动、测量时段改变或确实不舒服；这组数据不能直接说明焦虑或需要喝咖啡。',['method'])
-    elif pulse.current.value is not None or hrv.current.value is not None:
-        add('check','心率数据怎样参与建议','已读取可用的心率类记录，缺测项仍保留为空；这些记录用于查看相对个人常态的变化，不用于推断心情，也不作为咖啡因摄入的开关。',['method'])
+    if day is not None and yesterday <= day <= today and _has_hr_or_hrv(features, day):
+        assess_day = day
+    elif _has_hr_or_hrv(features, today):
+        assess_day = today
+    elif _has_hr_or_hrv(features, yesterday):
+        assess_day = yesterday
+    else:
+        assess_day = None
+    if assess_day is not None:
+        signals = assess(features, assess_day, contexts).signals
+        pulse, hrv = signals['resting_hr'], signals['hrv_sdnn']
+        when = '今天' if assess_day == today else '昨天'
+        # 偏离 1 个稳健尺度只触发核对提示，不改变咖啡因剂量或宣称疲劳原因。
+        if pulse.z is not None and hrv.z is not None and pulse.z >= 1 and hrv.z <= -1:
+            add('check','先核对身体感受',f'{when}静息心率偏高、HRV 偏低于个人参照。先核对是否刚运动、测量时段改变或确实不舒服；这组数据不能直接说明焦虑或需要喝咖啡。',['method'])
+        elif pulse.current.value is not None or hrv.current.value is not None:
+            add('check','心率数据怎样参与建议','已读取可用的心率类记录，缺测项仍保留为空；这些记录用于查看相对个人常态的变化，不用于推断心情，也不作为咖啡因摄入的开关。',['method'])
 
     fatigue = [(local(e['at']),e['value']) for e in events if e['kind']=='fatigue'
                and local(e['at']) <= now and local(e['at']).date()==today]
@@ -123,7 +152,7 @@ def build(now, features, contexts, blocks, plans, events, prefs, recommendation,
     target = target_for(prefs, now)
     caffeine = {'status':'needs_sleep_target','cutoff':None,'candidate':None}
     if not target:
-        expired = bool(prefs.get('target_sleep'))
+        expired = bool(prefs.get('target_sleep')) and local(prefs['target_sleep']) <= now
         text = ('上次目标入睡时间已过，请更新。' if expired else '先补充下一次主要睡眠的目标入睡时间。')
         text += ' 未填写有效目标时，不生成喝咖啡时刻或停用钟点。'
         add('caffeine','先保护下一次主要睡眠',text,['caffeine','dose'])

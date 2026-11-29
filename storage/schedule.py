@@ -122,12 +122,19 @@ def contexts(db, profile, zone_name):
     zone = ZoneInfo(zone_name)
     derived = {}
     for r in records(db, profile, "schedule_blocks"):
-        start = utc_time(r["start"]).astimezone(zone).date()
-        end = utc_time(r["end"]).astimezone(zone).date()
+        start_dt = utc_time(r["start"]).astimezone(zone)
+        end_dt = utc_time(r["end"]).astimezone(zone)
+        start = start_dt.date()
+        last_active = (end_dt - timedelta(microseconds=1)).date() if end_dt > start_dt else start
         if r["kind"] == "night":
             derived[start] = "night"
-            if end > start and derived.get(end) != "night":
-                derived[end] = "recovery"
+            recovery_day = (
+                last_active
+                if last_active > start
+                else (start + timedelta(days=1) if start_dt.hour < 6 else None)
+            )
+            if recovery_day and derived.get(recovery_day) != "night":
+                derived[recovery_day] = "recovery"
         elif r["kind"] == "day":
             derived.setdefault(start, "day")
     return {**seeds, **derived, **{d: c for d, c in manual.items() if c is not None}}

@@ -115,6 +115,8 @@ def parse_batch(text):
     for i, s in take(counts["sampleCount"], "sample"):
         if not is_uuid(s.get("uuid")) or not s.get("type") or s.get("kind") not in KINDS or not is_ms(s.get("start")):
             raise BadRequest(f"sample {i}: bad uuid, type, kind, or start")
+        if "end" in s and s["end"] is not None and not is_ms(s["end"]):
+            raise BadRequest(f"sample {i}: bad end")
         if KINDS[s["kind"]] and s.get(KINDS[s["kind"]]) is None:
             raise BadRequest(f"sample {i}: {s['kind']} sample missing {KINDS[s['kind']]}")
         b["samples"].append(s)  # the stored line keeps the sender's spelling; the key column does not

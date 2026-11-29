@@ -7,6 +7,15 @@
       content="width=device-width, initial-scale=1, viewport-fit=cover"
     />
     <meta name="theme-color" content="#f6f7f3" />
+    <script>
+      try {
+        const p = JSON.parse(localStorage.getItem("yh-display-v2") || "{}");
+        const t = ["light", "dark", "auto"].includes(p.theme) ? p.theme : "auto";
+        document.documentElement.dataset.theme = t;
+        if (t === "dark" || (t === "auto" && matchMedia("(prefers-color-scheme:dark)").matches))
+          document.querySelector('meta[name="theme-color"]').content = "#0d1619";
+      } catch {}
+    </script>
     <title>夜航 · 身体与日程</title>
     <link rel="icon" href="/assets/mark.svg" type="image/svg+xml" />
     <link rel="stylesheet" href="/assets/style.css" />
@@ -39,8 +48,11 @@
     </main>
     <dialog id="sheet" aria-labelledby="sheetTitle">
       <div class="sheethead">
-        <h2 id="sheetTitle"></h2>
-        <button class="close" aria-label="关闭">×</button>
+        <div class="sheetnav">
+          <button type="button" class="quiet sheetback" id="sheetBack" hidden aria-label="返回上一级">‹ 返回</button>
+          <h2 id="sheetTitle"></h2>
+        </div>
+        <button type="button" class="close" aria-label="关闭">×</button>
       </div>
       <div id="sheetbody"></div>
     </dialog>

@@ -1,4 +1,4 @@
-#define Version "0.1.0-beta.2"
+#define Version "0.1.0-beta.4"
 [Setup]
 AppId={{64E6063B-B74A-489A-AF0E-304C92A5DD31}
 AppName=夜航

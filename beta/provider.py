@@ -11,6 +11,7 @@ from urllib.parse import quote, urlsplit
 
 import httpx
 import keyring
+from keyring.errors import KeyringError
 from PIL import Image, ImageOps
 import pypdfium2 as pdfium
 
@@ -51,7 +52,13 @@ def clean(raw):
 def saved(scope="text"):
     path = config_path(scope)
     if path.exists():
-        return json.loads(path.read_text(encoding="utf8"))
+        try:
+            data = json.loads(path.read_text(encoding="utf8"))
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            raise ValueError("本地模型配置文件已损坏，请重新保存模型设置。") from None
+        if not isinstance(data, dict):
+            raise ValueError("本地模型配置文件格式无效，请重新保存模型设置。")
+        return data
     if scope == "vision":
         return saved("text")
     return dict(
@@ -69,7 +76,10 @@ def secret(cfg, scope="text"):
     # The vision service inherits the text credential only while it inherits that service.
     if scope == "vision" and not config_path("vision").exists():
         scope = "text"
-    key = keyring.get_password("yehang-beta", scope + "-" + identity(cfg))
+    try:
+        key = keyring.get_password("yehang-beta", scope + "-" + identity(cfg))
+    except KeyringError:
+        key = None
     if key:
         return key
     if cfg["base"] == os.getenv("YEHANG_API_BASE_URL", "").rstrip("/") and cfg[
@@ -88,7 +98,10 @@ def save(raw):
     key = str(raw.get("key", "")).strip() or secret(cfg, scope)
     if not key:
         raise ValueError("请填写该供应商的 API Key。")
-    keyring.set_password("yehang-beta", scope + "-" + identity(cfg), key)
+    try:
+        keyring.set_password("yehang-beta", scope + "-" + identity(cfg), key)
+    except KeyringError:
+        raise ValueError("无法访问系统凭据库，请检查本机密钥环状态或使用环境变量配置 API Key。") from None
     path.parent.mkdir(parents=True, exist_ok=True)
     from tempfile import NamedTemporaryFile
 
@@ -114,9 +127,13 @@ def request(cfg, key, path, payload=None):
     base = cfg["base"]
     if not urlsplit(base).path.strip("/"):
         base += "/v1beta" if proto == "gemini" else "/v1"
+    host = (urlsplit(base).hostname or "").lower()
+    trust_env = host not in {"localhost", "127.0.0.1", "::1"}
     try:
         with httpx.Client(
-            timeout=httpx.Timeout(90, connect=12), follow_redirects=False
+            timeout=httpx.Timeout(90, connect=12),
+            follow_redirects=False,
+            trust_env=trust_env,
         ) as client:
             r = client.request(
                 "POST" if payload is not None else "GET",
@@ -128,7 +145,10 @@ def request(cfg, key, path, payload=None):
                 raise ValueError(
                     f"供应商返回 HTTP {r.status_code}，请检查协议、密钥、模型和文件支持。"
                 )
-            return r.json()
+            try:
+                return r.json()
+            except ValueError:
+                raise ValueError("供应商返回了非 JSON 响应，请检查接口地址和协议。") from None
     except httpx.HTTPError:
         raise ValueError("无法连接模型服务，请检查地址和网络。") from None
 
@@ -138,18 +158,34 @@ def models(raw):
     data = request(
         cfg, raw.get("key") or secret(cfg, raw.get("scope", "text")), "/models"
     )
-    return [
-        m.get("id") or m.get("name", "").removeprefix("models/")
-        for m in data.get("data", data.get("models", []))
-    ]
+    if not isinstance(data, dict):
+        raise ValueError("供应商返回的模型列表格式无效，请检查接口地址和协议。")
+    items = data.get("data") if "data" in data else data.get("models", [])
+    if not isinstance(items, list):
+        raise ValueError("供应商返回的模型列表格式无效，请检查接口地址和协议。")
+    out = []
+    for m in items:
+        if not isinstance(m, dict):
+            raise ValueError("供应商返回的模型列表格式无效，请检查接口地址和协议。")
+        name = m.get("id") or str(m.get("name") or "").removeprefix("models/")
+        if name:
+            out.append(name)
+    return out
 
 
 def complete(prompt, images=()):
     scope = "vision" if images else "text"
-    cfg = clean(saved(scope))
-    key, model, proto = secret(cfg, scope), cfg["model"], cfg["protocol"]
-    if not model:
+    raw = saved(scope)
+    if not str(raw.get("base", "")).strip():
+        raise ValueError(
+            "请先在模型设置中配置模型接口地址与模型名称。"
+            if scope == "text"
+            else "请先在模型设置中配置或继承多模态模型（接口地址与模型名称）。"
+        )
+    if not str(raw.get("model", "")).strip():
         raise ValueError("请在模型设置中选择模型。")
+    cfg = clean(raw)
+    key, model, proto = secret(cfg, scope), cfg["model"], cfg["protocol"]
     if proto == "gemini":
         parts = [{"text": prompt}] + [
             {"inlineData": {"mimeType": "image/jpeg", "data": i}} for i in images
@@ -162,11 +198,6 @@ def complete(prompt, images=()):
             + ":generateContent",
             {"contents": [{"role": "user", "parts": parts}]},
         )
-        texts = [
-            p["text"]
-            for p in result["candidates"][0]["content"]["parts"]
-            if "text" in p and not p.get("thought")
-        ]
     elif proto == "anthropic":
         parts = [{"type": "text", "text": prompt}] + [
             {
@@ -185,7 +216,6 @@ def complete(prompt, images=()):
                 "messages": [{"role": "user", "content": parts}],
             },
         )
-        texts = [p["text"] for p in result["content"] if p["type"] == "text"]
     elif proto == "responses":
         parts = [{"type": "input_text", "text": prompt}] + [
             {"type": "input_image", "image_url": "data:image/jpeg;base64," + i}
@@ -197,12 +227,6 @@ def complete(prompt, images=()):
             "/responses",
             {"model": model, "input": [{"role": "user", "content": parts}]},
         )
-        texts = [
-            p["text"]
-            for item in result["output"]
-            for p in item.get("content", [])
-            if p["type"] == "output_text"
-        ]
     else:
         parts = [{"type": "text", "text": prompt}] + [
             {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + i}}
@@ -217,7 +241,40 @@ def complete(prompt, images=()):
                 "messages": [{"role": "user", "content": parts if images else prompt}],
             },
         )
-        texts = [result["choices"][0]["message"]["content"]]
+    try:
+        if not isinstance(result, dict):
+            raise TypeError("expected dict")
+        if proto == "gemini":
+            parts = result["candidates"][0]["content"]["parts"]
+            texts = [
+                p["text"]
+                for p in parts
+                if isinstance(p, dict) and isinstance(p.get("text"), str) and not p.get("thought")
+            ]
+        elif proto == "anthropic":
+            texts = [
+                p["text"]
+                for p in result["content"]
+                if isinstance(p, dict) and p.get("type") == "text" and isinstance(p.get("text"), str)
+            ]
+        elif proto == "responses":
+            texts = [
+                p["text"]
+                for item in result["output"]
+                if isinstance(item, dict)
+                for p in (item.get("content") or [])
+                if isinstance(p, dict) and p.get("type") == "output_text" and isinstance(p.get("text"), str)
+            ]
+        else:
+            content = result["choices"][0]["message"].get("content")
+            if content is None:
+                texts = []
+            elif isinstance(content, str):
+                texts = [content]
+            else:
+                raise TypeError("unexpected content type")
+    except (KeyError, IndexError, TypeError, AttributeError):
+        raise ValueError("模型返回格式异常或为空，请检查模型与协议设置。") from None
     text = "\n".join(texts).strip()
     if not text:
         raise ValueError("模型没有返回可读取的内容。")
@@ -225,7 +282,13 @@ def complete(prompt, images=()):
 
 
 def encoded(image):
-    rgb = ImageOps.exif_transpose(image).convert("RGB")
+    img = ImageOps.exif_transpose(image)
+    if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+        rgba = img.convert("RGBA")
+        bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+        rgb = Image.alpha_composite(bg, rgba).convert("RGB")
+    else:
+        rgb = img.convert("RGB")
     rgb.thumbnail((2100, 2100))
     buf = io.BytesIO()
     rgb.save(buf, "JPEG", quality=88)

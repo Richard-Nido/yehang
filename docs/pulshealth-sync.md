@@ -9,9 +9,9 @@ Mac 安装包使用 `~/Library/Application Support/Yehang/interactive.sqlite3`�
 ## iPhone
 
 1. Mac 和 iPhone 连接可信的同一 Wi-Fi，保持夜航运行。此原型为 HTTP（未加密），只用于本次短期验证，不用于公共网络或公网。正式发行前应补齐适合手机客户端的 HTTPS／可信网络方案。
-2. PulsHealth → Connections → ＋ → Your database。Database URL 填 `http://电脑局域网IP:8520`；Token 从夜航数据输入页复制。填写的是 Mac 的 Wi-Fi 地址，不是 127.0.0.1。
+2. PulsHealth → sync → ＋ → Your database。在夜航点「显示连接地址」，选择和手机处于同一网络的网卡，复制完整地址（默认 `http://电脑局域网IP:8520`）到 Database URL；用「复制连接口令」填写 Token。
 3. Test Connection，Save & Apply。在 Raw Samples 中选择 Sleep Analysis、Resting Heart Rate、Heart Rate Variability SDNN。免费版先三项；不要以 Aggregates（日汇总）替代原始样本。
-4. 允许所选健康读取权限，并让手机解锁、App 保持前台完成首次同步。记录同步状态和夜航接收计数，然后再次同步，检查总量未翻倍。
+4. 允许所选健康读取权限，并让手机解锁、App 保持前台完成首次同步。夜航显示本批接收、核对、写入和提交进度，并累计本次开启后成功保存的批数及新增记录数。协议没有提供手机剩余批数；最近一批保存后继续等待下一批。记录同步状态和夜航接收计数，然后再次同步，检查总量未翻倍。
 5. 夜航个人档案总览自动使用收到的记录。点“停止同步”关闭临时接收端。关闭启动终端也会结束两项服务。
 
 ## 支持范围

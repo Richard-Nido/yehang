@@ -1,5 +1,7 @@
 """夜航 Beta local API and web application."""
 
+import errno
+import sqlite3
 import json
 import os
 import sys
@@ -23,7 +25,7 @@ DATA = (
     else ROOT / ".local"
 )
 os.environ.setdefault("YEHANG_DB_PATH", str(DATA / "interactive.sqlite3"))
-MAX_UPLOAD = 1024**3
+MAX_SCHEDULE_UPLOAD = 1024**3
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(
     TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "[::1]"]
@@ -65,11 +67,30 @@ def health_sync_status():
         return {**controller.info(), **status(db)}
 
 
+@app.get("/api/health-sync/progress")
+def health_sync_progress():
+    from beta.health_sync import controller
+    return dict(running=bool(controller.worker and controller.worker.is_alive()), **controller.progress.snapshot())
+
+
 @app.post("/api/health-sync")
 def health_sync_control(body: dict):
     from beta.health_sync import controller
     if body.get("action") == "start":
-        return controller.start(int(body.get("port", 8520)))
+        raw_port = body.get("port", 8520)
+        if isinstance(raw_port, bool) or raw_port is None:
+            raise ValueError("同步端口须为 0 至 65535 的整数。")
+        if isinstance(raw_port, str):
+            if not raw_port.strip().isdigit():
+                raise ValueError("同步端口须为 0 至 65535 的整数。")
+            port = int(raw_port.strip())
+        elif isinstance(raw_port, int):
+            port = raw_port
+        else:
+            raise ValueError("同步端口须为 0 至 65535 的整数。")
+        if not 0 <= port <= 65535:
+            raise ValueError("同步端口须为 0 至 65535 的整数。")
+        return controller.start(port)
     if body.get("action") == "stop":
         return controller.stop()
     raise ValueError("未知同步操作")
@@ -81,9 +102,10 @@ def state(
     day: str | None = None,
     week: str | None = None,
     scheduleStart: str | None = None,
+    clock: str | None = None,
 ):
     with ws.open_workspace() as db:
-        return service.snapshot(db, profile, day, week, scheduleStart)
+        return service.snapshot(db, profile, day, week, scheduleStart, clock)
 
 
 @app.get("/api/provider")
@@ -111,7 +133,7 @@ def get_models(body: dict):
 def coaching_preferences(body: dict):
     from beta import coaching
     with ws.open_workspace() as db:
-        state = service.snapshot(db, body["profile"])
+        state = service.snapshot(db, body["profile"], clock=body.get("clock"))
         return coaching.save_preferences(db, body["profile"], service.mode(body["profile"]),
             body["revision"], body, state["now"])
 
@@ -119,7 +141,7 @@ def coaching_preferences(body: dict):
 @app.post("/api/explanation")
 def explain(body: dict):
     with ws.open_workspace() as db:
-        state = service.snapshot(db, body["profile"], body.get("day"))
+        state = service.snapshot(db, body["profile"], body.get("day"), clock=body.get("clock"))
     advice = state["coaching"]
     result = {"source": "rules", "items": [c["text"] for c in advice["cards"]],
               "text": "\n".join(c["text"] for c in advice["cards"]), **advice}
@@ -250,19 +272,24 @@ async def upload(
         raise ValueError("不支持此文件格式。")
     if kind == "health" and profile != service.PERSON:
         raise ValueError("请切换到我的档案后导入健康记录。")
-    if int(request.headers.get("content-length", 0)) > MAX_UPLOAD:
+    if kind == "schedule" and int(request.headers.get("content-length", 0)) > MAX_SCHEDULE_UPLOAD:
         return JSONResponse({"error": "单个文件上限为 1 GB。"}, status_code=413)
     with tempfile.TemporaryDirectory() as folder:
         path = Path(folder) / ("upload" + extension)
         count = 0
-        with path.open("wb") as dest:
-            async for block in request.stream():
-                count += len(block)
-                if count > MAX_UPLOAD:
-                    return JSONResponse(
-                        {"error": "单个文件上限为 1 GB。"}, status_code=413
-                    )
-                dest.write(block)
+        try:
+            with path.open("wb") as dest:
+                async for block in request.stream():
+                    count += len(block)
+                    if kind == "schedule" and count > MAX_SCHEDULE_UPLOAD:
+                        return JSONResponse(
+                            {"error": "单个文件上限为 1 GB。"}, status_code=413
+                        )
+                    dest.write(block)
+        except OSError as exc:
+            if exc.errno == errno.ENOSPC:
+                raise ValueError("临时磁盘空间不足，请释放空间后重新导入。") from None
+            raise
 
         def process():
             if kind == "schedule":
@@ -278,6 +305,10 @@ async def upload(
             try:
                 with ws.open_workspace() as db:
                     return imports.import_health(path, db, profile)
+            except sqlite3.OperationalError as exc:
+                if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_FULL:
+                    raise ValueError("健康数据库所在磁盘空间不足，本次导入已撤销。") from None
+                raise
             except (ValueError, OSError):
                 raise
             except Exception:

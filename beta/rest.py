@@ -105,10 +105,13 @@ def recommend(now, blocks, plans, features, contexts, latest_end=None):
                 anchor = start.replace(hour=14, minute=0)
                 after = [e for _, e in nights if e <= start < e + 3 * 60 * MIN]
                 before = [s for s, _ in nights if start < s <= start + 4 * 60 * MIN]
+                upcoming = [s for s, _ in nights if start < s <= start + 16 * 60 * MIN]
                 if after:
                     anchor = max(after) + 30 * MIN
                 elif before:
                     anchor = min(before) - 90 * MIN
+                elif upcoming:
+                    anchor = min(upcoming) - 90 * MIN
                 distance = abs((start - anchor) / MIN)
                 cost = (
                     (start.date() - day).days * 1500
@@ -168,16 +171,14 @@ def followup(plan, rows, sources, now):
             for r in good
             if r["metric"] == metric and r["source"] == sources.get(metric)
         ]
-        before = [
-            r["value"]
-            for r in selected
-            if start - DAY <= local(r["start"]) and local(r["end"]) <= start
-        ]
-        after = [
-            r["value"]
-            for r in selected
-            if end <= local(r["start"]) and local(r["end"]) < end + DAY
-        ]
+        before, after = [], []
+        for r in selected:
+            a, b = local(r["start"]), local(r["end"])
+            mid = a + (b - a) / 2
+            if start - DAY <= mid <= start:
+                before.append(r["value"])
+            elif end <= mid < end + DAY:
+                after.append(r["value"])
         if before and after:
             details.append(
                 f"{label}中位数 {median(before):g} → {median(after):g} {unit}（休息前后各 24 小时）。"

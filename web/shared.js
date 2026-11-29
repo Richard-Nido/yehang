@@ -39,7 +39,6 @@ export const state = {
       : "personal-main",
   data: null,
   page: "home",
-  day: "",
   week: "",
 };
 export const daysFrom = (date, n) =>
@@ -75,8 +74,17 @@ export async function api(path, data) {
         }
       : {},
   );
-  const j = await r.json();
-  if (!r.ok) throw Error(j.error || "操作未完成");
+  let j = null;
+  try {
+    j = await r.json();
+  } catch {
+    throw Error(
+      r.ok
+        ? "服务返回了无法解析的数据，请稍后重试。"
+        : `服务暂时不可用（HTTP ${r.status}），请稍后重试。`,
+    );
+  }
+  if (!r.ok) throw Error(j?.error || "操作未完成");
   return j;
 }
 export const payload = (extra) => ({
@@ -95,7 +103,16 @@ export function busy(label, progress) {
   }
 }
 export function upload(kind, file, week) {
-  if (file.size > 1024 ** 3) throw Error("单个文件上限为 1 GB。");
+  if (kind === "schedule" && file.size > 1024 ** 3)
+    throw Error("单个文件上限为 1 GB。");
+  const large = kind === "health" && file.size >= 100 * 1024 ** 2;
+  const size =
+    file.size >= 1024 ** 3
+      ? (file.size / 1024 ** 3).toFixed(1) + " GiB"
+      : Math.ceil(file.size / 1024 ** 2) + " MiB";
+  const label = large
+    ? "正在上传 " + size + " · 因文件较大，所需时间较长"
+    : "正在上传…";
   const ext = file.name.split(".").pop();
   return new Promise((resolve, reject) => {
     const x = new XMLHttpRequest();
@@ -105,33 +122,89 @@ export function upload(kind, file, week) {
     );
     x.setRequestHeader("X-Yehang", "1");
     x.upload.onprogress = (e) =>
-      busy("正在上传…", e.lengthComputable ? (100 * e.loaded) / e.total : null);
+      busy(label, e.lengthComputable ? (100 * e.loaded) / e.total : null);
     x.upload.onload = () =>
-      busy(kind === "health" ? "正在解析并保存健康记录…" : "模型正在读取排班…");
+      busy(
+        kind === "health"
+          ? large
+            ? "上传完成 · 正在解析较大的健康文件，请保持页面打开"
+            : "正在解析并保存健康记录…"
+          : "模型正在读取排班…",
+      );
     x.onerror = () => reject(Error("上传连接中断，请重试。"));
     x.onload = () => {
+      let v;
       try {
-        const v = JSON.parse(x.responseText);
-        if (x.status >= 400) throw Error(v.error || "导入失败");
-        resolve(v);
-      } catch (e) {
-        reject(e);
+        v = JSON.parse(x.responseText);
+      } catch {
+        return reject(
+          Error(
+            x.status >= 400
+              ? `上传处理失败（HTTP ${x.status}），请稍后重试。`
+              : "服务返回了无法解析的响应，请重试。",
+          ),
+        );
       }
+      if (x.status >= 400) return reject(Error(v?.error || "导入失败"));
+      resolve(v);
     };
-    busy("正在上传…", 0);
+    busy(label, 0);
     x.send(file);
   });
 }
-export function modal(title, body) {
+let modalStack = [];
+let modelSettingsHandler = null;
+export function registerModelSettings(fn) {
+  modelSettingsHandler = fn;
+}
+export function openModelSettings(scope = "text", opts = {}) {
+  if (modelSettingsHandler) return modelSettingsHandler(scope, opts);
+}
+export async function switchProfile(p, refresh) {
+  state.p = p;
+  localStorage.setItem("yh-profile", p);
+  state.week = "";
+  state.scheduleStart = "";
+  close();
+  await refresh();
+}
+export function modal(title, body, opts = {}) {
   const el = $("#sheet");
+  if (opts?.onBack) modalStack.push(opts.onBack);
+  else if (!opts?.keepStack) modalStack = [];
+  const backBtn = $("#sheetBack");
+  if (backBtn) backBtn.hidden = modalStack.length === 0;
   $("h2", el).textContent = title;
   $("#sheetbody").innerHTML = body;
   if (!el.open) el.showModal();
+  el.scrollTop = 0;
   return $("#sheetbody");
 }
-export const close = () => $("#sheet").close();
-$(".close").onclick = close;
-export function timeWheel(title, initial, commit, withDate = true) {
+export function goBack() {
+  const fn = modalStack.pop();
+  if (fn) fn();
+  else close();
+}
+export const close = () => {
+  modalStack = [];
+  const backBtn = $("#sheetBack");
+  if (backBtn) backBtn.hidden = true;
+  $("#sheet").close();
+};
+if ($("#sheetBack")) $("#sheetBack").onclick = goBack;
+$(".close").onclick = () => (modalStack.length ? goBack() : close());
+$("#sheet").addEventListener("cancel", (e) => {
+  if (modalStack.length) {
+    e.preventDefault();
+    goBack();
+  }
+});
+$("#sheet").addEventListener("close", () => {
+  modalStack = [];
+  const backBtn = $("#sheetBack");
+  if (backBtn) backBtn.hidden = true;
+});
+export function timeWheel(title, initial, commit, withDate = true, opts = {}) {
   const h = Number(initial.slice(11, 13)),
     m = Number(initial.slice(14, 16));
   const wheel = (n, name) =>
@@ -139,6 +212,7 @@ export function timeWheel(title, initial, commit, withDate = true) {
   const b = modal(
     title,
     `${withDate ? `<label class="field">日期<input type="date" id="wdate" value="${initial.slice(0, 10)}"></label>` : ""}<div class="wheels">${wheel(24, "小时")}<b>:</b>${wheel(60, "分钟")}</div><p class="note">上下滚动选择时间，也可以点选或使用方向键。</p><button class="primary" id="wdone">确定时间</button>`,
+    opts,
   );
   const wheels = $$(".wheel", b);
   wheels.forEach((w, i) => {
@@ -164,7 +238,8 @@ export function timeWheel(title, initial, commit, withDate = true) {
     const t = wheels
       .map((w) => String(Math.round(w.scrollTop / 44)).padStart(2, "0"))
       .join(":");
-    close();
+    if (opts?.onBack || opts?.keepStack) modalStack.pop();
+    else close();
     commit(at(d, t));
   };
 }
@@ -180,7 +255,7 @@ export function bindDrop(id, handler) {
     try {
       await handler(f);
     } catch (e) {
-      toast(e.message);
+      if (!e?.handled) toast(e.message);
     } finally {
       state.uploading = false;
       busy(null);

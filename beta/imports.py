@@ -9,7 +9,7 @@ from uuid import uuid4
 
 import ijson
 from adapters.health import ALIAS, _SourceAliases, _xml_records, _digest, record_key
-from adapters.field_mapping import TYPE_MAP, normalize_value, RecordError
+from adapters.field_mapping import TYPE_MAP, normalize_value, parse_time, RecordError
 from beta.timebase import local
 from storage import workspace as ws
 from storage.schedule import locked_profile
@@ -29,10 +29,25 @@ def json_rows(path):
                 and value not in {"records", "schema_version", "mode"}
             ):
                 raise ValueError("健康 JSON 含有不支持的顶层字段。")
-            if prefix in {"schema_version", "mode"} and event == "string":
+            if prefix == "schema_version":
+                if event != "string" or value != "1.0":
+                    raise ValueError(
+                        "请选择个人健康 JSON（schema_version 1.0、mode personal）或 Apple 健康 XML。"
+                    )
                 header[prefix] = value
-            if prefix == "records" and event == "start_array":
-                found = True
+            elif prefix == "mode":
+                if event != "string" or value != "personal":
+                    raise ValueError(
+                        "请选择个人健康 JSON（schema_version 1.0、mode personal）或 Apple 健康 XML。"
+                    )
+                header[prefix] = value
+            elif prefix == "records":
+                if event == "start_array":
+                    found = True
+                elif event != "end_array":
+                    raise ValueError(
+                        "请选择个人健康 JSON（schema_version 1.0、mode personal）或 Apple 健康 XML。"
+                    )
             if prefix == "records.item" and event == "start_map":
                 obj = ijson.ObjectBuilder()
                 obj.event(event, value)
@@ -54,15 +69,15 @@ def json_rows(path):
 
 
 def normalized(path, aliases, counts):
-    xml = path.suffix == ".xml"
+    xml = path.suffix.lower() == ".xml"
     metrics = set(TYPE_MAP.values())
     for raw in _xml_records(path) if xml else json_rows(path):
         metric = TYPE_MAP.get(raw.get("type")) if xml else raw.get("metric")
         if metric not in metrics:
             continue
         try:
-            start = local(raw["startDate" if xml else "start"])
-            end = local(raw["endDate" if xml else "end"])
+            start = parse_time(raw["startDate" if xml else "start"])
+            end = parse_time(raw["endDate" if xml else "end"])
             if end < start or (end == start and metric == "sleep"):
                 raise ValueError()
             value, unit = normalize_value(
@@ -107,8 +122,13 @@ def import_health(path, db, profile):
             (profile, token, "{}"),
         )
         rows = normalized(path, aliases, counts)
+        min_day = max_day = None
         while batch := list(islice(rows, 1024)):
             for action, row, content, ids in ws.classify(db, profile, batch, {}):
+                s_day = local(row["start"]).date()
+                e_day = local(row["end"]).date()
+                min_day = s_day if min_day is None else min(min_day, s_day)
+                max_day = e_day if max_day is None else max(max_day, e_day)
                 counts[action] += 1
                 if action == "added":
                     db.execute(
@@ -131,8 +151,22 @@ def import_health(path, db, profile):
                     "INSERT INTO identities VALUES (?,?,?,?)",
                     ((profile, row["source"], i, content) for i in ids),
                 )
+                if action == "conflict":
+                    db.execute(
+                        "INSERT INTO conflicts VALUES (?,?,?,?,?)",
+                        (
+                            profile,
+                            token,
+                            row["source"],
+                            row["id"],
+                            json.dumps(row, ensure_ascii=False),
+                        ),
+                    )
         aliases.save()
         settings = {"mode": "personal", "analysis_tz": "Asia/Shanghai"}
+        if min_day is not None and max_day is not None:
+            settings["date_from"] = min_day.isoformat()
+            settings["date_to"] = max_day.isoformat()
         if mapping.exists():
             settings["source_map"] = json.loads(mapping.read_text(encoding="utf8"))
         db.execute(

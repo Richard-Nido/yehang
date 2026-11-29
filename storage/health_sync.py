@@ -1,8 +1,9 @@
 """HealthKit 样本适配后的事务入库；同步客户端与夜航分析层分离。"""
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
+import math
 from uuid import UUID
 
 from adapters.field_mapping import TYPE_MAP, normalize_value
@@ -42,7 +43,7 @@ def source_alias(db, sample):
         return found[0]
     hint = ' '.join(fields).lower()
     kind = 'watch' if 'watch' in hint or '手表' in hint else 'phone' if 'iphone' in hint else 'other'
-    used = {r[0] for r in db.execute('SELECT source FROM samples WHERE profile_id=?', (PROFILE,))}
+    used = {r[0] for r in db.execute('SELECT DISTINCT source FROM samples WHERE profile_id=?', (PROFILE,))}
     used.update(r[0] for r in db.execute('SELECT alias FROM health_sync_sources'))
     i = 1
     while f'{kind}_{i}' in used:
@@ -53,9 +54,13 @@ def source_alias(db, sample):
 
 
 def instant(value):
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or value == 0:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value == 0:
         raise ValueError('样本时间必须是非零毫秒时间戳')
-    return local(datetime.fromtimestamp(value / 1000, timezone.utc)).isoformat()
+    try:
+        dt = datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(milliseconds=value)
+        return local(dt).isoformat()
+    except (OverflowError, OSError) as exc:
+        raise ValueError('样本时间超出可表示范围') from exc
 
 
 def normalized(db, sample):
@@ -65,7 +70,7 @@ def normalized(db, sample):
     if sample.get('kind') != ('category' if metric == 'sleep' else 'quantity'):
         raise ValueError('指标与样本类别不一致')
     start = instant(sample['start'])
-    end = instant(sample.get('end') or sample['start'])
+    end = instant(sample['start'] if sample.get('end') is None else sample['end'])
     if end < start or (metric == 'sleep' and start == end):
         raise ValueError('样本起止时间无效')
     if metric == 'sleep':
@@ -79,7 +84,7 @@ def normalized(db, sample):
                 start=start, end=end, value=value, unit=unit)
 
 
-def apply_batch(db, batch, user_id):
+def apply_batch(db, batch, user_id, progress=None):
     initialize(db)
     batch_id = str(UUID(batch['header']['batchID']))
     with locked_profile(db, PROFILE, 'personal'):
@@ -92,7 +97,10 @@ def apply_batch(db, batch, user_id):
             return dict(json.loads(old[0]), replayed=True)
         db.execute('INSERT OR IGNORE INTO health_sync_owner VALUES (?)', (user_id,))
         rows, counts = [], Counter(accepted=0, duplicates=0, deleted=0, ignored=0)
-        for sample in batch['samples']:
+        samples = batch['samples']
+        for index, sample in enumerate(samples):
+            if progress and index % 128 == 0:
+                progress('checking', index, len(samples))
             row = normalized(db, sample)
             if row is None:
                 counts['ignored'] += 1
@@ -107,8 +115,13 @@ def apply_batch(db, batch, user_id):
             if previous and previous[0] != content:
                 raise ValueError('同一 HealthKit UUID 的内容发生冲突，整批未写入')
             rows.append(row)
+        total = len(rows) + len(batch["deletions"])
+        def written(n):
+            if progress:
+                progress("writing", n, total)
+        written(0)
         added, duplicates, conflict = ws._insert_batch(db, PROFILE, 'puls-' + batch_id, rows,
-            {'mode': 'personal', 'analysis_tz': 'Asia/Shanghai', 'file': 'PulsHealth', 'transport': 'puls-v1'})
+            {'mode': 'personal', 'analysis_tz': 'Asia/Shanghai', 'file': 'PulsHealth', 'transport': 'puls-v1'}, on_progress=written)
         if conflict:
             raise ValueError('健康记录身份冲突，整批未写入')
         counts['accepted'] = added
@@ -116,7 +129,9 @@ def apply_batch(db, batch, user_id):
         for row in rows:
             db.execute('INSERT OR IGNORE INTO health_sync_ids VALUES (?,?,?,?)',
                        (user_id, row['id'], row['source'], ws.content_key(row)))
-        for item in batch['deletions']:
+        for i, item in enumerate(batch['deletions']):
+            if i % 128 == 0:
+                written(len(rows) + i)
             if item['type'] not in TYPE_MAP:
                 counts['ignored'] += 1
                 continue
@@ -134,6 +149,8 @@ def apply_batch(db, batch, user_id):
                                                 (PROFILE, content)).rowcount
         counts['ignored'] += sum(len(batch[k]) for k in ('routes', 'series', 'aggregates', 'activitySummaries'))
         counts['ignored'] += int(batch['profile'] is not None)
+        if progress:
+            progress('committing', 0, None)
         result = dict(counts, routePoints=0, seriesPoints=0, aggregateSamples=0, activitySummaries=0)
         db.execute('INSERT INTO health_sync_batches VALUES (?,?,?,?)',
                    (user_id, batch_id, json.dumps(result), datetime.now(timezone.utc).isoformat()))

@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 PYTHON="${PYTHON:-.venv/bin/python}"
-export YEHANG_BUILD_VERSION="0.1.0-beta.3"
+export YEHANG_BUILD_VERSION="0.1.0-beta.4"
 export YEHANG_BUILD_COMMIT="$(git rev-parse HEAD)"
 "$PYTHON" packaging/notices.py
 "$PYTHON" - <<'PY'

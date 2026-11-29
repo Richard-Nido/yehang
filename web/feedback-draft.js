@@ -44,21 +44,28 @@ export function feedbackDraft(plan, refresh) {
         fatigue.disabled = result.value === "跳过";
       };
       result.onchange();
-      $("#saveDraft", root).onclick = async () => {
+      const saveDraftBtn = $("#saveDraft", root);
+      saveDraftBtn.onclick = async () => {
+        if (saveDraftBtn.disabled) return;
         if (!result.value) return toast("请先选择执行情况");
-        await api(
-          "feedback",
-          payload({
-            ...plan,
-            status: result.value,
-            fatigue:
-              fatigue.disabled || !fatigue.value ? null : Number(fatigue.value),
-            note: $("#draftNote", root).value,
-          }),
-        );
-        close();
-        await refresh();
-        toast("已保存复盘反馈");
+        saveDraftBtn.disabled = true;
+        try {
+          await api(
+            "feedback",
+            payload({
+              ...plan,
+              status: result.value,
+              fatigue:
+                fatigue.disabled || !fatigue.value ? null : Number(fatigue.value),
+              note: $("#draftNote", root).value,
+            }),
+          );
+          close();
+          await refresh();
+          toast("已保存复盘反馈");
+        } finally {
+          if (saveDraftBtn.isConnected) saveDraftBtn.disabled = false;
+        }
       };
     } catch (e) {
       status.textContent = e.message;

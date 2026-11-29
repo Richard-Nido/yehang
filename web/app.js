@@ -1,3 +1,4 @@
+import { clockValue } from "./clock.js";
 import { syncPanel, bindSync } from "./health-sync.js";
 import { preferences } from "./preferences.js";
 import {
@@ -15,6 +16,8 @@ import {
   dropZone,
   bindDrop,
   weekday,
+  registerModelSettings,
+  switchProfile,
 } from "./shared.js";
 import { home, clearExplanation } from "./home.js";
 import { schedulePage } from "./schedule.js";
@@ -40,22 +43,13 @@ $("main").insertAdjacentHTML(
 );
 $("#mSettings").onclick = () =>
   preferences(refresh, settings, clearExplanation);
-async function switchProfile(p) {
-  state.p = p;
-  localStorage.setItem("yh-profile", p);
-  state.day = "";
-  state.week = "";
-  state.scheduleStart = "";
-  close();
-  await refresh();
-}
 function profiles() {
   modal(
     "选择档案",
     `<div class="stack"><div class="panel"><h3>我的档案</h3><p class="note">使用本机保存的健康记录和日程。</p><button id="mine" class="primary">进入我的档案</button></div><div class="panel"><h3>体验示例</h3><p class="note">用一周虚构排班和健康数据体验完整流程。示例时钟固定在 11 月 3 日。</p><button id="demo" class="ghost">打开示例档案</button></div></div>`,
   );
-  $("#mine").onclick = () => switchProfile("personal-main");
-  $("#demo").onclick = () => switchProfile("synthetic-demo");
+  $("#mine").onclick = () => switchProfile("personal-main", refresh);
+  $("#demo").onclick = () => switchProfile("synthetic-demo", refresh);
 }
 $("#profile").onclick = profiles;
 $("#mProfile").onclick = profiles;
@@ -65,7 +59,7 @@ const protocolOptions = [
   ["anthropic", "Anthropic Messages"],
   ["gemini", "Google Gemini"],
 ];
-async function settings(scope = "text") {
+async function settings(scope = "text", opts = {}) {
   const cfg = await api("provider?scope=" + scope);
   const text = scope === "text";
   const b = modal(
@@ -76,6 +70,7 @@ async function settings(scope = "text") {
  <label class="field">API Key<input id="key" type="password" autocomplete="off" placeholder="${cfg.base ? "使用已保存的密钥，或输入新密钥" : "输入供应商密钥"}"></label>
  <label class="field">模型名称<input id="model" required placeholder="选择或输入供应商的模型 ID" value="${esc(cfg.model)}"></label><section id="availableModels" class="modelPicker" hidden><label class="field">选择可用模型<input type="search" id="filterModels" placeholder="搜索全部模型"></label><div id="modelList" class="modelOptions" role="group" aria-label="可用模型"></div></section>
  <div class="wrap"><button type="button" class="ghost" id="models">获取模型列表</button><button type="submit" class="primary">保存配置</button></div><p class="detail" id="providerMsg" role="status"></p></form>${!text && cfg.independent ? '<button id="inherit" class="quiet">改用生理解读的服务</button>' : ""}`,
+    opts,
   );
   const raw = () => ({
     scope,
@@ -84,8 +79,8 @@ async function settings(scope = "text") {
     key: $("#key", b).value.trim(),
     model: $("#model", b).value.trim(),
   });
-  $("#pText").onclick = () => settings("text");
-  $("#pVision").onclick = () => settings("vision");
+  $("#pText").onclick = () => settings("text", { keepStack: true });
+  $("#pVision").onclick = () => settings("vision", { keepStack: true });
   $("#models").onclick = async () => {
     const msg = $("#providerMsg");
     msg.textContent = "正在读取供应商模型…";
@@ -133,6 +128,9 @@ async function settings(scope = "text") {
   };
   $("#providerForm").onsubmit = async (e) => {
     e.preventDefault();
+    const submitBtn = $('button[type="submit"]', b);
+    if (submitBtn.disabled) return;
+    submitBtn.disabled = true;
     try {
       await api("provider", raw());
       clearExplanation();
@@ -141,27 +139,37 @@ async function settings(scope = "text") {
       await refresh();
     } catch (err) {
       $("#providerMsg").textContent = err.message;
+    } finally {
+      if (submitBtn.isConnected) submitBtn.disabled = false;
     }
   };
-  if ($("#inherit"))
-    $("#inherit").onclick = async () => {
-      await api("provider/inherit", {});
-      close();
-      toast("排班识别已改用生理解读的服务");
+  if ($("#inherit")) {
+    const inheritBtn = $("#inherit");
+    inheritBtn.onclick = async () => {
+      if (inheritBtn.disabled) return;
+      inheritBtn.disabled = true;
+      try {
+        await api("provider/inherit", {});
+        close();
+        toast("排班识别已改用生理解读的服务");
+      } finally {
+        if (inheritBtn.isConnected) inheritBtn.disabled = false;
+      }
     };
+  }
 }
+registerModelSettings(settings);
 function dataPage(refresh) {
   const demo = state.p === "synthetic-demo";
   $("#screen").innerHTML =
-    `${demo ? "" : syncPanel()}<section class="panel section"><h2>导入健康记录</h2><p class="note">在 iPhone 的「健康 → 头像 → 导出所有健康数据」导出并解压，选择 export.xml。也支持夜航格式的个人 JSON。</p>${demo ? "<button id='personalImport' class='primary'>切换到我的档案并导入</button>" : dropZone("health", ".xml,.json", "将健康文件拖放到这里", "XML 或 JSON · 单个文件最大 1 GB")}<p class="detail section">系统自动合并重复记录，并按上海时间归日。</p></section><section class="panel section"><div class="row"><div><h3>排班表</h3><p class="detail">从 Office 文件、PDF 或图片识别班次，也可逐日点选。</p></div><a class="button" href="#schedule">导入排班</a></div></section>`;
+    `${demo ? "" : syncPanel()}<section class="panel section"><h2>导入健康记录</h2><p class="note">在 iPhone 的「健康 → 头像 → 导出所有健康数据」导出并解压，选择 export.xml。也支持夜航格式的个人 JSON。</p>${demo ? "<button id='personalImport' class='primary'>切换到我的档案并导入</button>" : dropZone("health", ".xml,.json", "将健康文件拖放到这里", "XML 或 JSON · 支持完整健康导出文件")}<p class="detail section">系统自动合并重复记录，并按上海时间归日。</p></section><section class="panel section"><div class="row"><div><h3>排班表</h3><p class="detail">从 Office 文件、PDF 或图片识别班次，也可逐日点选。</p></div><a class="button" href="#schedule">导入排班</a></div></section>`;
   if (demo) {
-    $("#personalImport").onclick = () => switchProfile("personal-main");
+    $("#personalImport").onclick = () => switchProfile("personal-main", refresh);
     return;
   }
-  bindSync(refresh);
+  bindSync();
   bindDrop("health", async (f) => {
     const j = await upload("health", f);
-    state.day = "";
     await refresh();
     busy(null);
     modal(
@@ -194,7 +202,7 @@ async function refresh() {
   try {
     const params = new URLSearchParams({
       profile: state.p,
-      ...(state.day && { day: state.day }),
+      ...(clockValue() && { clock: clockValue() }),
       ...(state.week && { week: state.week }),
       ...(state.scheduleStart && { scheduleStart: state.scheduleStart }),
     });
@@ -208,7 +216,8 @@ async function refresh() {
       " 月 " +
       Number(date.slice(8)) +
       " 日　" +
-      weekday(date);
+      weekday(date) +
+      (d.testClock ? " · 测试 " + d.now.slice(11, 16) : "");
     render(refresh);
     if (
       lastPage &&
@@ -216,13 +225,12 @@ async function refresh() {
       document.documentElement.dataset.motion !== "reduce" &&
       !matchMedia("(prefers-reduced-motion: reduce)").matches
     ) {
-      $("#screen").animate(
-        [
-          { opacity: 0.55, transform: "translateY(5px)" },
-          { opacity: 1, transform: "none" },
-        ],
-        { duration: 180, easing: "cubic-bezier(.2,.75,.25,1)" },
-      );
+      const screenEl = $("#screen");
+      screenEl.style.transition = "none";
+      screenEl.style.opacity = "0.55";
+      void screenEl.offsetWidth;
+      screenEl.style.transition = "";
+      screenEl.style.opacity = "";
     }
     lastPage = state.page;
   } catch (e) {
@@ -245,12 +253,34 @@ refresh();
 
 // 有新批次时刷新当前个人页面；没有变化时不重复触发分析或打断编辑。
 let syncRevision;
+let checkingSync = false;
 setInterval(async () => {
-  if (state.p !== "personal-main" || document.hidden || document.querySelector("dialog[open]") ||
-      document.activeElement?.matches("input,textarea,select")) return;
+  if (
+    checkingSync ||
+    state.page !== "home" ||
+    state.p !== "personal-main" ||
+    document.hidden ||
+    document.querySelector("dialog[open]") ||
+    document.activeElement?.matches("input,textarea,select")
+  )
+    return;
+  checkingSync = true;
   try {
-    const s = await api("health-sync");
-    if (syncRevision !== undefined && s.last_sync !== syncRevision) { clearExplanation(); await refresh(); }
-    syncRevision = s.last_sync;
-  } catch (_) { /* 服务未运行时沿用当前页面 */ }
+    const s = await api("health-sync/progress");
+    if (
+      state.page !== "home" ||
+      state.p !== "personal-main" ||
+      document.querySelector("dialog[open]")
+    )
+      return;
+    if (s.change && s.change !== syncRevision && !s.active) {
+      syncRevision = s.change;
+      clearExplanation(state.p);
+      await refresh();
+    }
+  } catch (_) {
+    /* 下一轮自动重试 */
+  } finally {
+    checkingSync = false;
+  }
 }, 5000);
